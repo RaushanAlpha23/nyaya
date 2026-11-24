@@ -26,6 +26,9 @@ class Settings(BaseSettings):
     # --- App ---
     env: Literal["local", "test", "prod"] = "local"
     log_level: Literal["DEBUG", "INFO", "WARNING", "ERROR"] = "INFO"
+    # JSON log lines (for log collectors) or readable console lines.
+    # None means JSON unless env is local.
+    log_json: bool | None = None
 
     # --- PostgreSQL (plain Postgres, no Supabase auth or RLS) ---
     # Use a direct or session-mode connection, not transaction pooling,
@@ -88,6 +91,7 @@ class Settings(BaseSettings):
     # --- Tracing (toggle to protect the free LangSmith quota) ---
     langsmith_enabled: bool = False
     langsmith_api_key: SecretStr | None = None
+    langsmith_project: str = "nyaya"
 
     @model_validator(mode="after")
     def _check_prod_safety(self) -> "Settings":

@@ -15,6 +15,7 @@ from sqlalchemy.ext.asyncio import AsyncConnection
 
 from nyaya.api.cookies import FINGERPRINT_COOKIE
 from nyaya.auth.tokens import AccessClaims, TokenError, decode_access_token
+from nyaya.logging_setup import tenant_id_var
 from nyaya.tenancy import TenantContext
 
 
@@ -47,9 +48,13 @@ async def get_claims(request: Request) -> AccessClaims:
     if scheme.lower() != "bearer" or not token or not fingerprint:
         raise _unauthorized()
     try:
-        return decode_access_token(token, fingerprint)
+        claims = decode_access_token(token, fingerprint)
     except TokenError:
         raise _unauthorized() from None
+    # From here on, every log line of this request carries the tenant id.
+    tenant_id_var.set(str(claims.tenant_id))
+    request.state.tenant_id = str(claims.tenant_id)
+    return claims
 
 
 async def get_tenant(claims: Annotated[AccessClaims, Depends(get_claims)]) -> TenantContext:

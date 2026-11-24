@@ -1,5 +1,19 @@
-# Only local services. Postgres (Supabase), Mongo (Atlas) and Qdrant are cloud-hosted.
-# MinIO and Redpanda are added in later milestones.
+# Local services only. Postgres (Supabase), Mongo (Atlas) and Qdrant (Qdrant Cloud) are hosted.
+#
+# Profiles let you start only what a task needs:
+#   core  redis                       rate limiting now; Celery broker and caches later
+#   test  postgres-test               throwaway local Postgres so tests run in seconds
+#
+# Planned profiles (not defined yet):
+#   idp   minio, celery worker, redpanda      ingestion pipeline (M2) and events (M8)
+#   obs   prometheus, grafana                 metrics (M12)
+#   ml    model server                        gRPC reranker and router (M10)
+#
+# There is no "search" profile: Elasticsearch was dropped (ADR 003) and Qdrant runs in the cloud.
+#
+# Usage:
+#   docker compose --profile core up -d redis
+#   docker compose --profile test up -d postgres-test      (or: python scripts/local_test_db.py)
 services:
   redis:
     image: redis:7-alpine
@@ -13,6 +27,22 @@ services:
       interval: 5s
       timeout: 3s
       retries: 10
+
+  postgres-test:
+    image: postgres:16 # same major version as CI
+    profiles: ["test"]
+    environment:
+      POSTGRES_PASSWORD: postgres # local throwaway only; never reuse this anywhere real
+      POSTGRES_DB: nyaya
+    ports:
+      - "5433:5432" # 5433 so it never clashes with a Postgres installed on the machine
+    tmpfs:
+      - /var/lib/postgresql/data # lives in memory: fast, and wiped whenever the container stops
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d nyaya"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
 
 volumes:
   redis_data:
