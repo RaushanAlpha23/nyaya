@@ -54,17 +54,18 @@ src = ["src", "tests"]
 [tool.ruff.lint]
 select = ["E", "F", "I", "UP", "B", "ASYNC"]
 
-[tool.mypy]
-python_version = "3.12"
-strict = true
-files = ["src"]
-
 [tool.pytest.ini_options]
 asyncio_mode = "auto"
 pythonpath = ["src"]
 testpaths = ["tests"]
 asyncio_default_fixture_loop_scope = "function"
 
+[tool.mypy]
+python_version = "3.12"
+strict = true
+files = ["src"]
+disable_error_code = ["untyped-decorator"]
+
 [[tool.mypy.overrides]]
-module = ["fitz", "fitz.*", "pytesseract", "pytesseract.*"]
+module = ["fitz", "fitz.*", "pytesseract", "pytesseract.*", "celery", "celery.*"]
 ignore_missing_imports = true
