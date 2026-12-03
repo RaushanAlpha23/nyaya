@@ -82,7 +82,20 @@ class Settings(BaseSettings):
     # If Redis is down: true = let logins through (availability), false = refuse them (safety).
     rate_limit_fail_open: bool = True
 
+    # --- Ingestion & OCR (M2) ---
+    upload_max_mb: int = Field(default=50, ge=1, le=500)
+    ocr_provider: Literal["tesseract", "mistral", "google_docai"] = "tesseract"
+    ocr_max_pages_per_doc: int = Field(default=300, ge=1, le=5000)
+    ocr_monthly_budget_usd: float = Field(default=5.0, ge=0)
+    mistral_api_key: SecretStr | None = None
+    google_docai_project: str | None = None
+    google_docai_location: str = "us"
+    google_docai_processor_id: str | None = None
+    google_application_credentials: str | None = None
+
     # --- LLM gateway ---
+    llm_provider: Literal["gemini", "mistral", "openai", "anthropic"] = "gemini"
+    gemini_api_key: SecretStr | None = None
     openai_api_key: SecretStr | None = None
     anthropic_api_key: SecretStr | None = None
     llm_monthly_budget_usd: float = Field(default=10.0, ge=0)
@@ -103,6 +116,35 @@ class Settings(BaseSettings):
                 raise ValueError("NYAYA_COOKIE_SECURE must be true in prod")
         if self.langsmith_enabled and self.langsmith_api_key is None:
             raise ValueError("NYAYA_LANGSMITH_API_KEY is required when langsmith_enabled is true")
+
+        # Validate selected OCR provider credentials
+        if self.ocr_provider == "mistral" and self.mistral_api_key is None:
+            raise ValueError("NYAYA_MISTRAL_API_KEY is required when ocr_provider is mistral")
+        if self.ocr_provider == "google_docai" and not all(
+            [
+                self.google_docai_project,
+                self.google_docai_processor_id,
+                self.google_application_credentials,
+            ]
+        ):
+            raise ValueError(
+                "NYAYA_GOOGLE_DOCAI_PROJECT, NYAYA_GOOGLE_DOCAI_PROCESSOR_ID, and "
+                "NYAYA_GOOGLE_APPLICATION_CREDENTIALS are required when ocr_provider is google_docai"
+            )
+
+        # Validate selected LLM provider credentials (only enforced when a key is needed in M4+,
+        # or keep non-blocking in local/test if desired — here enforced when explicitly configured)
+        llm_keys: dict[str, SecretStr | None] = {
+            "gemini": self.gemini_api_key,
+            "mistral": self.mistral_api_key,
+            "openai": self.openai_api_key,
+            "anthropic": self.anthropic_api_key,
+        }
+        if self.env == "prod" and llm_keys[self.llm_provider] is None:
+            raise ValueError(
+                f"API key for selected NYAYA_LLM_PROVIDER ({self.llm_provider}) is required in prod"
+            )
+
         return self
 
 

@@ -1,19 +1,15 @@
 # Local services only. Postgres (Supabase), Mongo (Atlas) and Qdrant (Qdrant Cloud) are hosted.
 #
 # Profiles let you start only what a task needs:
-#   core  redis                       rate limiting now; Celery broker and caches later
-#   test  postgres-test               throwaway local Postgres so tests run in seconds
-#
-# Planned profiles (not defined yet):
-#   idp   minio, celery worker, redpanda      ingestion pipeline (M2) and events (M8)
-#   obs   prometheus, grafana                 metrics (M12)
-#   ml    model server                        gRPC reranker and router (M10)
-#
-# There is no "search" profile: Elasticsearch was dropped (ADR 003) and Qdrant runs in the cloud.
+#   core  redis                              rate limiting, Celery broker, caches
+#   test  postgres-test                      throwaway local Postgres so tests run in seconds
+#   idp   minio, minio-init, celery-worker, celery-beat   ingestion pipeline (M2)
 #
 # Usage:
 #   docker compose --profile core up -d redis
+#   docker compose --profile core --profile idp up -d
 #   docker compose --profile test up -d postgres-test      (or: python scripts/local_test_db.py)
+
 services:
   redis:
     image: redis:7-alpine
@@ -44,5 +40,68 @@ services:
       timeout: 3s
       retries: 20
 
+  minio:
+    image: minio/minio:latest
+    profiles: ["idp"]
+    command: server /data --console-address ":9001"
+    environment:
+      MINIO_ROOT_USER: ${NYAYA_S3_ACCESS_KEY:-minioadmin}
+      MINIO_ROOT_PASSWORD: ${NYAYA_S3_SECRET_KEY:-minioadmin}
+    ports:
+      - "9000:9000"
+      - "9001:9001"
+    volumes:
+      - minio_data:/data
+    healthcheck:
+      test: ["CMD", "mc", "ready", "local"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  minio-init:
+    image: minio/mc:latest
+    profiles: ["idp"]
+    depends_on:
+      minio:
+        condition: service_healthy
+    environment:
+      MINIO_ROOT_USER: ${NYAYA_S3_ACCESS_KEY:-minioadmin}
+      MINIO_ROOT_PASSWORD: ${NYAYA_S3_SECRET_KEY:-minioadmin}
+      NYAYA_S3_BUCKET: ${NYAYA_S3_BUCKET:-nyaya-files}
+    entrypoint: >
+      /bin/sh -c "
+      mc alias set local http://minio:9000 $$MINIO_ROOT_USER $$MINIO_ROOT_PASSWORD &&
+      mc mb --ignore-existing local/$$NYAYA_S3_BUCKET
+      "
+
+  celery-worker:
+    build: .
+    profiles: ["idp"]
+    command: celery -A nyaya.ingest.celery_app:celery_app worker --loglevel=info --concurrency=2
+    env_file: .env
+    environment:
+      PYTHONPATH: /app/src
+      NYAYA_REDIS_URL: redis://redis:6379/0
+      NYAYA_S3_ENDPOINT: http://minio:9000
+    depends_on:
+      redis:
+        condition: service_healthy
+      minio:
+        condition: service_healthy
+
+  celery-beat:
+    build: .
+    profiles: ["idp"]
+    command: celery -A nyaya.ingest.celery_app:celery_app beat --loglevel=info
+    env_file: .env
+    environment:
+      PYTHONPATH: /app/src
+      NYAYA_REDIS_URL: redis://redis:6379/0
+      NYAYA_S3_ENDPOINT: http://minio:9000
+    depends_on:
+      redis:
+        condition: service_healthy
+
 volumes:
   redis_data:
+  minio_data:
