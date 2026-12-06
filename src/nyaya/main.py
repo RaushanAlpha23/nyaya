@@ -14,7 +14,7 @@ from uuid import uuid4
 from fastapi import FastAPI, Request, Response
 from sqlalchemy.ext.asyncio import AsyncEngine
 
-from nyaya.api import routes_auth, routes_health
+from nyaya.api import routes_auth, routes_documents, routes_health
 from nyaya.config import get_settings
 from nyaya.db import make_engine
 from nyaya.health import Check, default_checks
@@ -100,6 +100,7 @@ def create_app(
 
     app.include_router(routes_health.router)
     app.include_router(routes_auth.router)
+    app.include_router(routes_documents.router)
     return app
 
 
