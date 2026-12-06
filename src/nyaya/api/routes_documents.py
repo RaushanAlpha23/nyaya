@@ -1,14 +1,25 @@
 """Document intake, batch status, page inspection, and admin dead-letter retry endpoints."""
 
+import asyncio
 import hashlib
 from typing import Annotated, Any
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, File, HTTPException, UploadFile
+from fastapi import (
+    APIRouter,
+    Depends,
+    File,
+    HTTPException,
+    UploadFile,
+    WebSocket,
+    WebSocketDisconnect,
+    status,
+)
 from pydantic import BaseModel
 
+from nyaya.api.cookies import FINGERPRINT_COOKIE
 from nyaya.api.deps import ClaimsDep, RequestIdDep, SessionDep, TenantDep, require_role
-from nyaya.auth.tokens import AccessClaims
+from nyaya.auth.tokens import AccessClaims, TokenError, decode_access_token
 from nyaya.config import get_settings
 from nyaya.ingest.tasks import enqueue_ingestion_chain
 from nyaya.repositories.audit import AuditRepository
@@ -19,6 +30,7 @@ from nyaya.repositories.documents import (
     StageRepository,
 )
 from nyaya.stores.object_store import TenantObjectStore
+from nyaya.tenancy import TenantContext
 
 router = APIRouter(tags=["documents"])
 
@@ -263,3 +275,89 @@ async def retry_dead_letter(
 
     task_id = enqueue_ingestion_chain(tenant.tenant_id, doc_id)
     return {"status": "requeued", "document_id": str(doc_id), "task_id": task_id}
+
+def _extract_ws_token(websocket: WebSocket) -> str | None:
+    """Read Bearer token from Authorization header or Sec-WebSocket-Protocol ('bearer, <jwt>')."""
+    auth_header = websocket.headers.get("authorization", "")
+    scheme, _, token = auth_header.partition(" ")
+    if scheme.lower() == "bearer" and token:
+        return token
+    proto_header = websocket.headers.get("sec-websocket-protocol", "")
+    parts = [p.strip() for p in proto_header.split(",") if p.strip()]
+    if len(parts) == 2 and parts[0].lower() == "bearer":
+        return parts[1]
+    return None
+
+
+@router.websocket("/batches/{batch_id}/events")
+async def batch_events(websocket: WebSocket, batch_id: UUID) -> None:
+    token = _extract_ws_token(websocket)
+    fingerprint = websocket.cookies.get(FINGERPRINT_COOKIE)
+    if not token or not fingerprint:
+        await websocket.close(code=status.WS_1008_POLICY_VIOLATION)
+        return
+
+    try:
+        claims = decode_access_token(token, fingerprint)
+    except TokenError:
+        await websocket.close(code=status.WS_1008_POLICY_VIOLATION)
+        return
+
+    tenant = TenantContext(claims.tenant_id)
+    subprotocol = "bearer" if "sec-websocket-protocol" in websocket.headers else None
+    await websocket.accept(subprotocol=subprotocol)
+
+    engine = websocket.app.state.engine
+    last_snapshot: str | None = None
+    terminal_doc_statuses = {"ready", "failed", "rejected"}
+
+    try:
+        while True:
+            async with engine.connect() as conn:
+                batch = await BatchRepository(conn, tenant).get_batch_with_items(batch_id)
+                if batch is None:
+                    await websocket.send_json({"error": "batch not found"})
+                    await websocket.close(code=status.WS_1008_POLICY_VIOLATION)
+                    return
+
+                docs = DocumentRepository(conn, tenant)
+                enriched_items: list[dict[str, Any]] = []
+                all_done = True
+
+                for item in batch["items"]:
+                    doc_status: str | None = None
+                    if item["document_id"] is not None:
+                        doc = await docs.get_by_id(item["document_id"])
+                        doc_status = doc["status"] if doc else None
+                    if item["outcome"] == "new" and doc_status not in terminal_doc_statuses:
+                        all_done = False
+                    enriched_items.append(
+                        {
+                            "id": str(item["id"]),
+                            "filename": item["filename"],
+                            "outcome": item["outcome"],
+                            "reason_code": item["reason_code"],
+                            "document_id": (
+                                str(item["document_id"]) if item["document_id"] else None
+                            ),
+                            "document_status": doc_status,
+                        }
+                    )
+
+            payload = {
+                "batch_id": str(batch_id),
+                "status": "completed" if all_done else batch["status"],
+                "items": enriched_items,
+            }
+            snapshot = str(payload)
+            if snapshot != last_snapshot:
+                await websocket.send_json(payload)
+                last_snapshot = snapshot
+
+            if all_done:
+                await websocket.close(code=status.WS_1000_NORMAL_CLOSURE)
+                return
+
+            await asyncio.sleep(1.0)
+    except WebSocketDisconnect:
+        return
