@@ -67,5 +67,5 @@ files = ["src"]
 disable_error_code = ["untyped-decorator"]
 
 [[tool.mypy.overrides]]
-module = ["fitz", "fitz.*", "pytesseract", "pytesseract.*", "celery", "celery.*"]
+module = ["fitz", "fitz.*", "pymupdf", "pymupdf.*", "pytesseract", "pytesseract.*", "celery", "celery.*"]
 ignore_missing_imports = true
