@@ -1,4 +1,4 @@
-"""Idempotent Celery stage tasks for document ingestion (M2) and periodic maintenance."""
+"""Idempotent Celery stage tasks for document ingestion (M2/M3) and periodic maintenance."""
 
 import asyncio
 from collections.abc import Awaitable, Callable, Coroutine
@@ -10,11 +10,17 @@ from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncConnection, create_async_engine
 from sqlalchemy.pool import NullPool
 
+from nyaya.clausetree.parser import (
+    ParsedDocumentTree,
+    extract_pdf_tables,
+    parse_pages_to_tree,
+)
 from nyaya.db import async_url
 from nyaya.ingest.celery_app import celery_app
 from nyaya.ingest.ocr import get_ocr_provider
 from nyaya.ingest.pdf import PdfValidationError, extract_native_pages, validate_pdf
 from nyaya.repositories.audit import AuditRepository
+from nyaya.repositories.clausetree import ClauseTreeRepository
 from nyaya.repositories.documents import (
     DeadLetterRepository,
     DocumentRepository,
@@ -78,11 +84,12 @@ async def _record_dead_letter(
 
 
 def enqueue_ingestion_chain(tenant_id: UUID, document_id: UUID) -> str:
-    """Dispatch the M2 ingestion Celery chain for a stored document."""
+    """Dispatch the ingestion Celery chain for a stored document."""
     initial: Payload = (str(tenant_id), str(document_id))
     workflow = chain(
         stage_validate.s(initial),
         stage_extract_and_persist.s(),
+        stage_structure_tree.s(),
     )
     async_result = workflow.apply_async()
     return str(async_result.id)
@@ -122,7 +129,6 @@ def stage_validate(self: Task, payload: Payload) -> Payload:
     except PdfValidationError as exc:
         error_code = exc.code
 
-        # Permanent validation failure: reject immediately without retrying
         async def _reject(conn: AsyncConnection) -> None:
             await StageRepository(conn, ctx).mark_failed(doc_id, stage_name, error_code)
             await DocumentRepository(conn, ctx).update_status(doc_id, "rejected")
@@ -181,7 +187,6 @@ def stage_extract_and_persist(self: Task, payload: Payload) -> Payload:
             total_cost = sum(r.cost_usd for r in ocr_results)
             ocr_by_page = {r.page_no: r for r in ocr_results}
 
-            # Store raw vendor OCR payload in MinIO if returned
             for r in ocr_results:
                 if r.raw_payload is not None:
                     raw_rel = f"ocr_raw/{doc['sha256'].hex()}_{ocr_provider.name}.json"
@@ -217,7 +222,6 @@ def stage_extract_and_persist(self: Task, payload: Payload) -> Payload:
                     )
 
             await docs.replace_pages(doc_id, page_rows)
-            await docs.update_status(doc_id, "ready")
             await stages.mark_done(
                 doc_id,
                 stage_name,
@@ -225,9 +229,71 @@ def stage_extract_and_persist(self: Task, payload: Payload) -> Payload:
                 pages_processed=total_pages,
                 cost_usd=total_cost,
             )
+
+        await _with_conn(_op)
+
+    try:
+        _run_async(_run())
+    except Exception as exc:
+        attempt = self.request.retries + 1
+        if self.request.retries >= self.max_retries:
+            _run_async(
+                _record_dead_letter(
+                    tenant_id, doc_id, stage_name, type(exc).__name__, str(exc), attempt
+                )
+            )
+            raise
+        raise self.retry(exc=exc, countdown=2**attempt) from exc
+
+    return payload
+
+
+@celery_app.task(bind=True, name="nyaya.ingest.tasks.stage_structure_tree", max_retries=3)
+def stage_structure_tree(self: Task, payload: Payload) -> Payload:
+    tenant_str, doc_str = payload
+    tenant_id, doc_id = UUID(tenant_str), UUID(doc_str)
+    ctx = TenantContext(tenant_id)
+    stage_name = "structure_tree"
+
+    async def _run() -> None:
+        async def _op(conn: AsyncConnection) -> None:
+            stages = StageRepository(conn, ctx)
+            existing = await stages.get_stage(doc_id, stage_name)
+            if existing and existing["status"] == "done":
+                return
+
+            await stages.mark_running(doc_id, stage_name)
+            docs = DocumentRepository(conn, ctx)
+            doc = await docs.get_by_id(doc_id)
+            if doc is None:
+                raise RuntimeError(f"Document {doc_id} not found")
+
+            pages = await docs.list_pages(doc_id)
+            page_pairs = [(int(p["page_no"]), str(p["text"])) for p in pages]
+            parsed = parse_pages_to_tree(page_pairs)
+
+            store = TenantObjectStore(ctx)
+            pdf_bytes = await store.get_bytes(doc["storage_key"])
+            tables = await asyncio.to_thread(extract_pdf_tables, pdf_bytes, parsed.clauses)
+
+            full_tree = ParsedDocumentTree(
+                clauses=parsed.clauses,
+                references=parsed.references,
+                definitions=parsed.definitions,
+                tables=tables,
+            )
+            await ClauseTreeRepository(conn, ctx).publish_version(
+                document_id=doc_id,
+                version_label="v1",
+                tree=full_tree,
+            )
+            await docs.update_status(doc_id, "ready")
+            await stages.mark_done(
+                doc_id, stage_name, provider="clausetree", pages_processed=len(pages)
+            )
             await AuditRepository(conn, ctx).record(
                 actor_type="system",
-                action="ingest.ready",
+                action="ingest.structured",
                 entity_type="document",
                 entity_id=str(doc_id),
             )
